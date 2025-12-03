@@ -189,7 +189,7 @@ def merge_orderbooks(base_df, dfs):
     return merged
 
 def add_return_features(df, windows=[5, 15, 30]):
-    """Add return and volatility features for different time windows"""
+    """Add step-based (row/tick) return and volatility features for different horizons"""
     result = df.copy()
     
     # Calculate returns
@@ -200,11 +200,122 @@ def add_return_features(df, windows=[5, 15, 30]):
                 # Calculate future returns
                 result[f'mid_price_return_{window}s'] = result['mid_price'].pct_change(-window)
                 
-                # Calculate volatility (rolling standard deviation of returns)
+                # Historical realized volatility over the past <window> steps (not forward-looking)
                 rolling_returns = result['mid_price'].pct_change().rolling(window)
                 result[f'mid_price_volatility_{window}s'] = rolling_returns.std()
+                # Temporary alias with clearer semantics for downstream consumers
+                result[f'hist_vol_{window}_steps'] = result[f'mid_price_volatility_{window}s']
             except Exception as e:
                 logger.error(f"Error calculating return features for window {window}s: {str(e)}")
+    
+    return result
+
+def add_time_based_forward_returns(df, horizons_seconds=(5, 15, 30)):
+    """Add time-based forward returns using true wall-clock horizons"""
+    if 'timestamp' not in df.columns or 'mid_price' not in df.columns:
+        logger.warning("Cannot add time-based returns without timestamp and mid_price columns")
+        return df
+    
+    result = df.copy()
+    
+    # Prepare the base (current) snapshot
+    base = result[['timestamp', 'mid_price']].copy()
+    base['_original_index'] = base.index
+    base['timestamp'] = pd.to_datetime(base['timestamp'], utc=True, errors='coerce')
+    base = base.dropna(subset=['timestamp'])
+    base = base.rename(columns={'mid_price': 'mid_price_now'}).sort_values('timestamp')
+    if base.empty:
+        logger.warning("No valid timestamps found for time-based return calculation")
+        return result
+    
+    # Prepare the future snapshot template once to avoid repeated copies
+    future_template = result[['timestamp', 'mid_price']].copy()
+    future_template['timestamp'] = pd.to_datetime(future_template['timestamp'], utc=True, errors='coerce')
+    future_template = future_template.dropna(subset=['timestamp']).sort_values('timestamp')
+    if future_template.empty:
+        logger.warning("No valid future timestamps found for time-based return calculation")
+        return result
+    
+    for horizon in horizons_seconds:
+        if horizon <= 0:
+            logger.warning(f"Skipping non-positive horizon {horizon} seconds")
+            continue
+        
+        future = future_template.copy()
+        future['timestamp'] = future['timestamp'] - pd.Timedelta(seconds=horizon)
+        future_col = f'mid_price_future_{horizon}s'
+        future = future.rename(columns={'mid_price': future_col})
+        
+        try:
+            merged = pd.merge_asof(
+                base[['timestamp', '_original_index', 'mid_price_now']],
+                future[['timestamp', future_col]],
+                on='timestamp',
+                direction='forward'
+            )
+            
+            return_col = f'mid_price_return_sec_{horizon}'
+            result[return_col] = np.nan
+            valid_idx = merged['_original_index']
+            result.loc[valid_idx, return_col] = (
+                merged[future_col] / merged['mid_price_now'] - 1.0
+            ).values
+        except Exception as exc:
+            logger.error(f"Error calculating {horizon}s time-based returns: {str(exc)}")
+    
+    return result
+
+def add_past_returns(df, steps=(1, 5, 15)):
+    """Add backward-looking step-based returns for short momentum features"""
+    if 'mid_price' not in df.columns:
+        logger.warning("Cannot add past returns without mid_price column")
+        return df
+    
+    result = df.copy()
+    for step in steps:
+        if step <= 0:
+            logger.warning(f"Skipping non-positive past return horizon {step}")
+            continue
+        result[f'ret_past_{step}_steps'] = result['mid_price'].pct_change(step)
+    return result
+
+def add_micro_deltas(df, exchanges=('binance_futures', 'hyperliquid', 'binance_spot', 'bybit_futures')):
+    """Add first differences for imbalance/spread across available exchanges"""
+    result = df.copy()
+    
+    if 'imbalance' in result.columns:
+        result['d_imbalance_1'] = result['imbalance'].diff()
+    if 'spread' in result.columns:
+        result['d_spread_1'] = result['spread'].diff()
+    
+    for ex in exchanges:
+        imbalance_col = f'imbalance.{ex}'
+        spread_col = f'spread.{ex}'
+        if imbalance_col in result.columns:
+            result[f'd_imbalance_1.{ex}'] = result[imbalance_col].diff()
+        if spread_col in result.columns:
+            result[f'd_spread_1.{ex}'] = result[spread_col].diff()
+    
+    return result
+
+def add_refresh_rate(df):
+    """Add delta between consecutive updates in milliseconds"""
+    if 'timestamp' not in df.columns:
+        logger.warning("Cannot add refresh rate without timestamp column")
+        return df
+    
+    result = df.copy()
+    result['timestamp'] = pd.to_datetime(result['timestamp'], utc=True, errors='coerce')
+    
+    ordered = result[['timestamp']].copy()
+    ordered['_original_index'] = ordered.index
+    ordered = ordered.dropna(subset=['timestamp']).sort_values('timestamp')
+    
+    ordered['delta_ms'] = ordered['timestamp'].diff().dt.total_seconds() * 1000.0
+    ordered.set_index('_original_index', inplace=True)
+    
+    result['delta_ms'] = np.nan
+    result.loc[ordered.index, 'delta_ms'] = ordered['delta_ms']
     
     return result
 
@@ -480,10 +591,6 @@ def process_chunk(base_df, orderbooks, trade_flows, funding_data, cross_ex_data,
         logger.info("Merging orderbook data...")
         merged = merge_orderbooks(base_df, orderbooks)
         
-        # Add return features
-        logger.info("Adding return features...")
-        merged = add_return_features(merged)
-        
         # Merge trade flow data
         if trade_flows:
             logger.info("Merging trade flow data...")
@@ -511,6 +618,22 @@ def process_chunk(base_df, orderbooks, trade_flows, funding_data, cross_ex_data,
             
             if not chunk_cross_ex.empty:
                 merged = merge_cross_exchange(merged, chunk_cross_ex)
+        
+        # Add return and market activity features after combining all market data
+        logger.info("Adding step-based return features...")
+        merged = add_return_features(merged)
+        
+        logger.info("Adding past step-based momentum features...")
+        merged = add_past_returns(merged)
+        
+        logger.info("Adding time-based forward return features...")
+        merged = add_time_based_forward_returns(merged)
+        
+        logger.info("Adding microstructure delta features...")
+        merged = add_micro_deltas(merged)
+        
+        logger.info("Adding refresh-rate features...")
+        merged = add_refresh_rate(merged)
         
         # Clean the dataframe
         logger.info("Cleaning and finalizing feature matrix...")
@@ -557,7 +680,7 @@ def main():
             dates = list_available_dates(log_dir, symbol, exchanges)
             logger.info(f"Found {len(dates)} available dates")
             # Start May
-            start_date = "2025-05-01"
+            start_date = "2025-05-03"
             dates = [d for d in dates if d >= start_date]
             logger.info(f"Filtered to {len(dates)} dates >= {start_date}")
         else:

@@ -1,4 +1,5 @@
 venv/
 .env/
 /venv
-/data
+/data/
+/data_chunks/
